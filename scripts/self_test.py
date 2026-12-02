@@ -294,6 +294,114 @@ def main() -> int:
           st == 409 and err_code(body_report) == "ORDER_NOT_ACTIVE", f"status={st}")
 
     # ===============================================================
+    # C 组：承托登记退回 + 旧账失托件逐件补正
+    # ===============================================================
+    log("=" * 72)
+    log("C 组：登记占用核对（退回）与旧账失托补正")
+    log("=" * 72)
+
+    # C.1 一副支架被在办单占用后，新件只靠这副支架 → 登记整笔退回。
+    holder = f"CH-{tag}"
+    shared = f"CS-{tag}"
+    backup = f"CSB-{tag}"
+    st, _ = request("POST", "/api/pieces", {
+        "code": holder, "name": "C组占用支架的件", "stand_codes": [shared, backup],
+    })
+    check(f"C.setup 登记 {holder}（{shared}/{backup}）", st == 201, f"status={st}")
+    st, order = request("POST", "/api/orders", {
+        "piece_code": holder, "stand_code": shared, "worker": "C组工人",
+    })
+    check("C.1 占用支架的领单成功", st == 201 and bool(order), f"status={st}")
+
+    only_code = f"CO-{tag}"
+    st, body = request("POST", "/api/pieces", {
+        "code": only_code, "name": "只靠被占用支架的新件", "stand_codes": [shared],
+    })
+    check("C.2 新登记只靠被占用支架 → 409 NO_AVAILABLE_STAND 整笔退回",
+          st == 409 and err_code(body) == "NO_AVAILABLE_STAND",
+          f"status={st} code={err_code(body)}")
+    st, _ = request("GET", f"/api/pieces/{only_code}")
+    check("C.3 退回后该件没有落账（404）", st == 404, f"status={st}")
+
+    # 同副被占用支架 + 一副空闲支架 → 登记成功（至少一副可用）。
+    red_code = f"CR-{tag}"
+    st, body = request("POST", "/api/pieces", {
+        "code": red_code, "stand_codes": [shared, backup],
+    })
+    check("C.4 带一副空闲支架的登记成功", st == 201, f"status={st} body={body}")
+
+    # 非落地件空承托登记拒绝；落地件留空允许。
+    st, body = request("POST", "/api/pieces", {"code": f"CE-{tag}", "floor": False, "stand_codes": []})
+    check("C.5 非落地件空承托登记被拒", st == 409 and err_code(body) == "NO_AVAILABLE_STAND",
+          f"status={st} code={err_code(body)}")
+    st, _ = request("POST", "/api/pieces", {"code": f"CF-{tag}", "floor": True, "stand_codes": []})
+    check("C.6 落地件空承托登记允许", st == 201, f"status={st}")
+
+    # C.7 复刻“旧账失托”：占用先入账、失托登记后到（现行登记核对会拦这种新数据，
+    #     故历史状态由演示端点直接写入沿用的 SQLite 卷）。
+    l_stand = f"LS-{tag}"
+    l_backup = f"LB-{tag}"
+    l_holder = f"LH-{tag}"
+    l_strand = f"LW-{tag}"
+    # 占用件：共享支架 + 自己的备份支架，领单绑共享支架（自身留备份，安全）。
+    st, _ = request("POST", "/api/pieces", {
+        "code": l_holder, "name": "占用共享支架的在办件", "stand_codes": [l_stand, l_backup],
+    })
+    check(f"C.setup 登记占用件 {l_holder}（{l_stand}/{l_backup}）", st == 201, f"status={st}")
+    st, holder_order = request("POST", "/api/orders", {
+        "piece_code": l_holder, "stand_code": l_stand, "worker": "旧账在办",
+    })
+    check("C.setup 占用件领单绑定共享支架", st == 201 and bool(holder_order), f"status={st}")
+    # 直接写入历史失托件：只登记已被占用的共享支架（现行 API 会退回，故走演示端点）。
+    # reset=true 保证本自测可对同一环境反复运行。
+    st, legacy = request("POST", "/api/demo/legacy-stranded?reset=true", {})
+    check("C.7 旧账失托演示场景写入成功", st == 200 and isinstance(legacy, dict), f"body={legacy}")
+    # 演示端点使用固定编号；本自测只验证其失托/补正语义，与 tag 件并存互不影响。
+    l_stand = legacy["legacy"]["stand_code"]
+    l_strand = legacy["legacy"]["stranded_piece"]
+
+    st, cl3 = request("GET", "/api/checklist")
+    stranded_set = {p["piece_code"] for p in cl3.get("stranded_pieces", [])}
+    claimable_set = {p["piece_code"] for p in cl3.get("claimable_pieces", [])}
+    check("C.8 清单在同快照列出失托件", l_strand in stranded_set, f"stranded={stranded_set}")
+    check("C.9 失托件不再被列为可领", l_strand not in claimable_set, f"claimable={claimable_set}")
+
+    st, body = request("POST", "/api/orders", {"piece_code": l_strand})
+    check("C.10 失托件补正前领单被拒 409 PIECE_STRANDED",
+          st == 409 and err_code(body) == "PIECE_STRANDED",
+          f"status={st} code={err_code(body)}")
+
+    # 失托存在期间，不新增失托的其他件仍可开工（含落地件）。
+    floor_code = f"CFL-{tag}"
+    st, _ = request("POST", "/api/pieces", {"code": floor_code, "floor": True, "stand_codes": []})
+    st, floor_order = request("POST", "/api/orders", {"piece_code": floor_code})
+    check("C.11 失托存在期间落地件仍可领单", st == 201 and bool(floor_order), f"status={st}")
+
+    # 逐件补正：登记一副未被占用的新支架。
+    new_stand = f"CLN-{tag}"
+    st, body = request("PUT", f"/api/pieces/{l_strand}", {
+        "code": l_strand, "name": "旧账失托件（已补正）", "floor": False,
+        "stand_codes": [l_stand, new_stand],
+    })
+    check("C.12 失托件补正登记成功", st == 200, f"status={st} body={body}")
+    st, cl4 = request("GET", "/api/checklist")
+    stranded_after = {p["piece_code"] for p in cl4.get("stranded_pieces", [])}
+    check("C.13 补正后失托清单不再含该件", l_strand not in stranded_after, f"stranded={stranded_after}")
+    entry = next((p for p in cl4.get("claimable_pieces", []) if p["piece_code"] == l_strand), None)
+    check("C.14 补正后该件回到可领清单", entry is not None and entry.get("claimable") is True)
+
+    # 补正后不带支架可立即领单（不新增占用）。
+    st, fixed_order = request("POST", "/api/orders", {"piece_code": l_strand, "worker": "补正工"})
+    check("C.15 补正后件级领单成功", st == 201 and bool(fixed_order), f"status={st}")
+
+    # 清单按支架列“拆除后新增失托”：旧账已失托不计入新增。
+    impact_old = next((x for x in cl3.get("stand_impacts", []) if x["stand_code"] == l_stand), None)
+    check("C.16 旧账支架拆除不重复计新增失托（danger=false）",
+          impact_old is not None and impact_old.get("danger") is False
+          and impact_old.get("would_strand") == [],
+          f"impact={impact_old}")
+
+    # ===============================================================
     # 汇总
     # ===============================================================
     elapsed = time.time() - started

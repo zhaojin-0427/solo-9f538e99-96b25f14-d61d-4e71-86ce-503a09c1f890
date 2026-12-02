@@ -223,19 +223,35 @@ def load_graph(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
     return {"stands": stands, "pieces": pieces}
 
 
-def safety_violations(
-    graph: dict[str, list[dict[str, Any]]],
-    committed_stand_ids: set[int],
-    extra_stand_id: int | None = None,
-) -> list[dict[str, Any]]:
-    """核对：所有在场（status != done）非落地件在“被占用支架”之外仍有承托。
+def _own_committed_stand_map(conn: sqlite3.Connection) -> dict[int, int]:
+    """件 → 它自己的在办单所绑定支架 id（无绑定/无在办单则不在映射里）。
 
-    `committed_stand_ids` 为当前在办单已绑定的支架；`extra_stand_id` 用于
-    清单里对某副支架做“假如现在拆它”的推演。
+    自己工单绑定的支架是“本件先行拆除”的对象，不能算成让本件失托的外部占用；
+    只有**别的在办单**占用的支架才会让该件失去承托。
     """
-    blocked = set(committed_stand_ids)
-    if extra_stand_id is not None:
-        blocked.add(extra_stand_id)
+    rows = conn.execute(
+        """
+        SELECT piece_id, stand_id FROM orders
+         WHERE status = 'active' AND stand_id IS NOT NULL
+        """
+    ).fetchall()
+    return {int(r["piece_id"]): int(r["stand_id"]) for r in rows}
+
+
+def _violations_for_graph(
+    graph: dict[str, list[dict[str, Any]]],
+    blocked_global: set[int],
+    own_stand_by_piece: dict[int, int] | None = None,
+    self_piece_id: int | None = None,
+    self_stand_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """按“不可用支架”集合列出全部在场非落地件的失托违例（含空承托登记）。
+
+    计算某件的可用支架时，会从 blocked 中剔除该件**自己在办单**绑定的支架。
+    `self_piece_id/self_stand_id` 用于领单/清单推演：模拟该件正在开立的新单
+    绑定某支架——该支架对本件同样不算外部占用（是它自己先行拆除的支架）。
+    """
+    own_stand_by_piece = dict(own_stand_by_piece or {})
     violations: list[dict[str, Any]] = []
     for p in graph["pieces"]:
         if p["floor"] or p["status"] == DISMANTLED:
@@ -254,7 +270,49 @@ def safety_violations(
                 }
             )
             continue
-        remaining = [s for s in registered if s["id"] not in blocked]
+        own_stand = own_stand_by_piece.get(p["id"])
+        # 自己已有在办单的件：占用自己支架是既成事实，不算失托/外部违例；
+        # 只有正在模拟的“新单”（self_piece_id）才做自身最后支架核对。
+        is_self_proposal = (
+            self_piece_id is not None
+            and self_stand_id is not None
+            and p["id"] == self_piece_id
+        )
+        if own_stand is not None and not is_self_proposal:
+            continue
+        # 模拟新单：本件自己要绑的支架（对本件不算外部占用）。
+        self_stand = self_stand_id if is_self_proposal else None
+        # 外部占用 = 全局阻塞中、不属于本件自己这张单的支架。
+        external_blocked = {
+            x for x in blocked_global if x != self_stand
+        }
+        if is_self_proposal:
+            # 自身规则：除自己绑定的这一副外，还须有一副未被别人占用的支架。
+            external_remaining = [
+                s for s in registered
+                if s["id"] != self_stand and s["id"] not in external_blocked
+            ]
+            if not external_remaining:
+                own_code = next(
+                    (s["code"] for s in registered if s["id"] == self_stand), ""
+                )
+                violations.append(
+                    {
+                        "piece_code": p["code"],
+                        "piece_name": p["name"],
+                        "reason": "SELF_LAST_STAND_BOUND",
+                        "message": (
+                            f"件 {p['code']} 不能绑定自己最后一副可用支架 {own_code}："
+                            "报拆完前它自身仍须保留至少一副未被占用的承托支架"
+                        ),
+                        "registered_stand_codes": codes,
+                        "blocked_stand_codes": [
+                            s["code"] for s in registered if s["id"] in external_blocked
+                        ],
+                    }
+                )
+            continue
+        remaining = [s for s in registered if s["id"] not in external_blocked]
         if not remaining:
             violations.append(
                 {
@@ -267,16 +325,129 @@ def safety_violations(
                     ),
                     "registered_stand_codes": codes,
                     "blocked_stand_codes": [
-                        s["code"] for s in registered if s["id"] in blocked
+                        s["code"] for s in registered if s["id"] in external_blocked
                     ],
                 }
             )
     return violations
 
 
+def stranded_pieces(
+    graph: dict[str, list[dict[str, Any]]],
+    committed_stand_ids: set[int],
+    own_stand_by_piece: dict[int, int] | None = None,
+) -> list[dict[str, Any]]:
+    """按当前已入账占用情况，列出**已失托**的在场非落地件（旧账遗留也会被列出）。
+
+    失托 = 登记的承托支架全部被**其他在办单**占用（或根本没登记承托支架）。
+    自己手里有在办单（含绑定了自己支架）的件不属于失托件——它正在被拆除流程处理；
+    失托件补正（重新登记出至少一副未被占用的支架）前不能领单。
+    """
+    own_piece_ids = set((own_stand_by_piece or {}).keys())
+    results = _violations_for_graph(
+        graph, set(committed_stand_ids), own_stand_by_piece
+    )
+    return [v for v in results if _piece_id_of(graph, v["piece_code"]) not in own_piece_ids]
+
+
+def _piece_id_of(
+    graph: dict[str, list[dict[str, Any]]], code: str
+) -> int | None:
+    for p in graph["pieces"]:
+        if p["code"] == code:
+            return int(p["id"])
+    return None
+
+
+def new_violations(
+    graph: dict[str, list[dict[str, Any]]],
+    committed_stand_ids: set[int],
+    extra_stand_id: int | None = None,
+    own_stand_by_piece: dict[int, int] | None = None,
+    self_piece_id: int | None = None,
+    self_stand_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """返回“在当前占用之上再占用 `extra_stand_id`”后**新增**的失托件。
+
+    旧账里已经失托的件（例如承托支架早被别的在办单占用）不算本笔新增，
+    因而不会阻塞与之无关的领单；只有本笔操作真正让某个此前仍有承托的件
+    失去最后一副可用支架时才计入。
+    """
+    # “之前”：当前真实在办占用下已存在的失托件（不含任何模拟新单）。
+    before = {
+        v["piece_code"]
+        for v in stranded_pieces(graph, committed_stand_ids, own_stand_by_piece)
+    }
+    # “之后”：在真实占用之上再占用 extra_stand_id，并叠加模拟新单的自身映射。
+    blocked_after = set(committed_stand_ids)
+    if extra_stand_id is not None:
+        blocked_after.add(extra_stand_id)
+    after = _violations_for_graph(
+        graph,
+        blocked_after,
+        own_stand_by_piece,
+        self_piece_id,
+        self_stand_id,
+    )
+    return [v for v in after if v["piece_code"] not in before]
+
+
 # ---------------------------------------------------------------------------
 # 登记
 # ---------------------------------------------------------------------------
+
+def _registration_violations(
+    conn: sqlite3.Connection,
+    piece_id: int,
+    floor: bool,
+    linked_codes: list[str],
+) -> list[dict[str, Any]]:
+    """登记/改填后的入账核对（非落地在场件）：至少留一副未被在办单占用的支架。
+
+    只核对本次登记的这一件——它是本笔事务唯一改动的承托关系；
+    其他件的既有失托属于旧账，可逐件补正，不在此拦截。
+    """
+    if floor:
+        return []
+    if not linked_codes:
+        return [
+            {
+                "reason": "EMPTY_SUPPORT_SET",
+                "message": "非落地件必须登记至少一副承托支架（落地件才可留空）",
+                "registered_stand_codes": [],
+                "blocked_stand_codes": [],
+            }
+        ]
+    placeholders = ",".join("?" for _ in linked_codes)
+    rows = conn.execute(
+        f"""
+        SELECT s.code AS code,
+               (SELECT GROUP_CONCAT(o.order_no, '||')
+                  FROM orders o
+                 WHERE o.stand_id = s.id AND o.status = 'active') AS committed_orders
+          FROM piece_stands ps JOIN stands s ON s.id = ps.stand_id
+         WHERE ps.piece_id = ? AND s.code IN ({placeholders})
+         ORDER BY s.code
+        """,
+        (piece_id, *linked_codes),
+    ).fetchall()
+    blocked = [r["code"] for r in rows if r["committed_orders"]]
+    available = [r["code"] for r in rows if not r["committed_orders"]]
+    if not available:
+        return [
+            {
+                "reason": "NO_AVAILABLE_STAND",
+                "message": (
+                    "登记核对未通过：该件登记的支架 "
+                    f"{', '.join(r['code'] for r in rows)} 均已被在办单占用，"
+                    "至少要留一副当前可用的支架，整笔登记退回"
+                ),
+                "registered_stand_codes": [r["code"] for r in rows],
+                "blocked_stand_codes": blocked,
+            }
+        ]
+    return []
+
 
 def register_stand(db: Database, payload: StandIn) -> dict[str, Any]:
     with db.write_tx() as conn:
@@ -338,6 +509,15 @@ def register_piece(db: Database, payload: PieceIn) -> dict[str, Any]:
                 (piece_id, stand["id"]),
             )
             linked.append(code)
+        # 入账时占用核对：非落地件至少留一副当前未被在办单占用的支架，否则整笔回滚。
+        violations = _registration_violations(conn, piece_id, payload.floor, linked)
+        if violations:
+            raise APIError(
+                409,
+                "NO_AVAILABLE_STAND",
+                "登记被退回：按当前已入账的支架占用情况，该件没有任何可用支架",
+                {"piece_code": payload.code, "violations": violations},
+            )
         _record_event(
             conn,
             "PIECE_REGISTERED",
@@ -375,6 +555,15 @@ def update_piece(db: Database, code: str, payload: PieceIn) -> dict[str, Any]:
                 (piece["id"], stand["id"]),
             )
             linked.append(stand_code)
+        # 改填同样按入账时占用核对：非落地件改后必须至少有一副可用支架，否则整笔回滚。
+        violations = _registration_violations(conn, piece["id"], payload.floor, linked)
+        if violations:
+            raise APIError(
+                409,
+                "NO_AVAILABLE_STAND",
+                "改填被退回：按当前已入账的支架占用情况，该件将没有任何可用支架",
+                {"piece_code": code, "violations": violations},
+            )
         _record_event(
             conn,
             "PIECE_UPDATED",
@@ -449,7 +638,32 @@ def claim_order(db: Database, payload: ClaimIn) -> dict[str, Any]:
                     },
                 )
 
-        # 3) 生成单号并先落账（含部分唯一索引兜底并发同件双发）。
+        # 3) 失托件补正前不能领单：按入账时的占用情况，该件自己得先有可用支架
+        #    （旧账遗留的失托件用 PUT /api/pieces/{code} 逐件补正后才能开工）。
+        graph = load_graph(conn)
+        committed_before = _active_committed_stand_ids(conn)
+        own_map = _own_committed_stand_map(conn)
+        already_stranded = {
+            v["piece_code"]: v
+            for v in stranded_pieces(graph, committed_before, own_map)
+        }
+        if piece["code"] in already_stranded:
+            v = already_stranded[piece["code"]]
+            raise APIError(
+                409,
+                "PIECE_STRANDED",
+                f"件 {piece['code']} 当前已失托（{v['message']}），"
+                "补正承托登记、留出至少一副可用支架前不能领单",
+                {
+                    "piece_code": piece["code"],
+                    "reason": v["reason"],
+                    "registered_stand_codes": v["registered_stand_codes"],
+                    "blocked_stand_codes": v["blocked_stand_codes"],
+                    "remediation": "PUT /api/pieces/{code} 重新登记未被占用的承托支架",
+                },
+            )
+
+        # 4) 生成单号并先落账（含部分唯一索引兜底并发同件双发）。
         order_no = _next_order_no(conn)
         try:
             conn.execute(
@@ -478,10 +692,25 @@ def claim_order(db: Database, payload: ClaimIn) -> dict[str, Any]:
             (piece["id"],),
         )
 
-        # 4) 按入账后的最新状态核对承托安全（新单绑定的支架已计入占用）。
-        graph = load_graph(conn)
-        committed = _active_committed_stand_ids(conn)
-        violations = safety_violations(graph, committed)
+        # 5) 按入账后的最新状态核对：只拒绝“本笔领单新增的失托”。
+        #    关系图（件-支架登记）在本事务里没有变化，复用落账前载入的同一份 graph；
+        #    基线占用 = 不含本单的 committed_before，本笔影响 = 新绑定的支架。
+        #    旧账里已经失托的件不在此拦截——它们走逐件补正流程；
+        #    其他件只要本笔之后不新增失托，就可以继续开工。
+        bound_stand_id = stand_row["id"] if stand_row is not None else None
+        violations = new_violations(
+            graph,
+            committed_before,
+            bound_stand_id,
+            own_map,
+            self_piece_id=piece["id"],
+            self_stand_id=bound_stand_id,
+        )
+        # 自绑最后一副可用支架与外部失托统一归入 LAST_SUPPORT_LOST 退回。
+        for v in violations:
+            if v.get("reason") == "SELF_LAST_STAND_BOUND":
+                v["reason"] = "LAST_SUPPORT_LOST"
+        # 不带支架领单（bound_stand_id 为 None）不会新增任何占用，因此不会新增失托。
         if violations:
             # 抛错会触发 write_tx 回滚，刚写入的工单一并撤销。
             raise APIError(
@@ -731,8 +960,11 @@ def build_checklist(db: Database) -> dict[str, Any]:
         ]
         generated_at = _now_iso()
 
-        pieces_by_id = {p["id"]: p for p in graph["pieces"]}
-        stands_by_id = {s["id"]: s for s in graph["stands"]}
+        own_map = _own_committed_stand_map(conn)
+
+        # 当前已失托的在场非落地件（含旧账遗留）；补正前不能领单。
+        stranded_now = stranded_pieces(graph, committed, own_map)
+        stranded_codes = {v["piece_code"] for v in stranded_now}
 
         # 每副支架的“假如拆除”影响分析（基于当前已入账状态 + 该支架被移除）。
         stand_impacts: list[dict[str, Any]] = []
@@ -743,12 +975,10 @@ def build_checklist(db: Database) -> dict[str, Any]:
                 if p["status"] != DISMANTLED
                 and any(x["id"] == s["id"] for x in p["supports"])
             ]
-            # 模拟拆掉该支架后的全局安全核对。
-            stranded_violations = safety_violations(graph, committed, extra_stand_id=s["id"])
-            stranded_here = [
-                v for v in stranded_violations
-                if s["code"] in v["blocked_stand_codes"]
-            ]
+            # 模拟拆掉该支架后，相对当前已入账状态“新增”的失托件。
+            added = new_violations(graph, committed, extra_stand_id=s["id"],
+                                   own_stand_by_piece=own_map)
+            added_here = [v for v in added if s["code"] in v["blocked_stand_codes"]]
             committed_orders = [
                 o["order_no"] for o in orders_active if o.get("stand") and o["stand"]["id"] == s["id"]
             ]
@@ -759,16 +989,19 @@ def build_checklist(db: Database) -> dict[str, Any]:
                     "note": s["note"],
                     "committed_by_orders": committed_orders,
                     "in_dismantling": bool(committed_orders),
+                    "currently_available": s["id"] not in committed,
                     "directly_supports": [
                         {
                             "piece_code": p["code"],
                             "piece_name": p["name"],
                             "status": p["status"],
                             "floor": p["floor"],
+                            "stranded": p["code"] in stranded_codes,
                         }
                         for p in direct
                     ],
                     "would_lose_support": [p["code"] for p in direct],
+                    # 拆除后会“新增”的失托件（已经失托的旧账件不计入）。
                     "would_strand": [
                         {
                             "piece_code": v["piece_code"],
@@ -776,22 +1009,53 @@ def build_checklist(db: Database) -> dict[str, Any]:
                             "reason": v["reason"],
                             "message": v["message"],
                         }
-                        for v in stranded_here
+                        for v in added_here
                     ],
-                    "danger": bool(stranded_here),
+                    "danger": bool(added_here),
                     "headline": (
-                        f"拆 {s['code']} 会使 {', '.join(v['piece_code'] for v in stranded_here)} "
+                        f"拆 {s['code']} 会使 {', '.join(v['piece_code'] for v in added_here)} "
                         f"失去最后一个支架"
-                        if stranded_here
-                        else f"拆 {s['code']} 不会让任何在场件失去全部承托"
+                        if added_here
+                        else f"拆 {s['code']} 不会新增失托件"
                     ),
                 }
             )
 
-        # 可领单的件（原位、无在办单），并给出每个绑定支架选项的安全推演。
+        # 失托件清单（与可领件同一份快照）：补正承托登记前不能领单。
+        stranded_items: list[dict[str, Any]] = []
+        for v in stranded_now:
+            p_detail = piece_dict(
+                conn,
+                conn.execute(
+                    "SELECT * FROM pieces WHERE code=?", (v["piece_code"],)
+                ).fetchone(),
+            )
+            stranded_items.append(
+                {
+                    "piece_code": v["piece_code"],
+                    "piece_name": v["piece_name"],
+                    "reason": v["reason"],
+                    "message": v["message"],
+                    "claimable": False,
+                    "blocked_reason": "STRANDED_PIECE",
+                    "registered_stand_codes": v["registered_stand_codes"],
+                    "blocked_stand_codes": v["blocked_stand_codes"],
+                    "available_stand_codes": [
+                        s["code"]
+                        for s in p_detail["supports"]
+                        if s["currently_available"]
+                    ],
+                    "remediation": "PUT /api/pieces/{code} 补正登记，留出至少一副可用支架",
+                }
+            )
+
+        # 可领单的件（原位、无在办单、当前未失托），并给出每个绑定支架选项的安全推演。
         claimable: list[dict[str, Any]] = []
         for p in graph["pieces"]:
             if p["status"] != IN_PLACE:
+                continue
+            if p["code"] in stranded_codes:
+                # 失托件只出现在 stranded_pieces，不能再被列为可领。
                 continue
             p_detail = piece_dict(
                 conn,
@@ -799,20 +1063,37 @@ def build_checklist(db: Database) -> dict[str, Any]:
             )
             options = []
             for s in p["supports"]:
-                violations = safety_violations(graph, committed, extra_stand_id=s["id"])
-                here = [v for v in violations if v["piece_code"] == p["code"]]
+                # 清单只推演外部影响：把本件作为“模拟新单”的自己传入，
+                # 本件自身的最后支架规则由 claim_order 统一拦截，这里只评估
+                # 绑该支架会不会让“别的件”新增失托。
+                added = new_violations(
+                    graph,
+                    committed,
+                    extra_stand_id=s["id"],
+                    own_stand_by_piece=own_map,
+                    self_piece_id=p["id"],
+                    self_stand_id=s["id"],
+                )
+                is_committed = s["id"] in committed
                 options.append(
                     {
                         "stand_code": s["code"],
                         "stand_name": s["name"],
-                        "safe_to_bind": not violations,
-                        # 绑定该支架后全局（含本件）会出的问题
+                        "committed_by_orders": [
+                            o["order_no"]
+                            for o in orders_active
+                            if o.get("stand") and o["stand"]["id"] == s["id"]
+                        ],
+                        # 可绑 = 当前未被在办单占用，且绑了不会新增任何失托件。
+                        "bindable": (not is_committed) and (not added),
+                        "safe_to_bind": (not is_committed) and (not added),
+                        # 绑定该支架后全局会新增的失托件
                         "would_strand": [
                             {
                                 "piece_code": v["piece_code"],
                                 "message": v["message"],
                             }
-                            for v in violations
+                            for v in added
                         ],
                         "self_remaining_supports": [
                             x["code"]
@@ -821,6 +1102,7 @@ def build_checklist(db: Database) -> dict[str, Any]:
                         ],
                     }
                 )
+            bindable_codes = [o["stand_code"] for o in options if o["bindable"]]
             claimable.append(
                 {
                     "piece_code": p["code"],
@@ -830,12 +1112,13 @@ def build_checklist(db: Database) -> dict[str, Any]:
                     "claim_endpoint": "POST /api/orders",
                     "claim_body_example": {
                         "piece_code": p["code"],
-                        **({"stand_code": p["supports"][0]["code"]} if p["supports"] else {}),
+                        **({"stand_code": bindable_codes[0]} if bindable_codes else {}),
                         "worker": "工人姓名",
                     },
                     "supports": p_detail["supports"],
                     "support_count": p_detail["support_count"],
                     "effective_support_count": p_detail["effective_support_count"],
+                    "bindable_stand_codes": bindable_codes,
                     "single_last_stand": (
                         not p["floor"]
                         and len([s for s in p["supports"] if s["id"] not in committed]) == 1
@@ -846,11 +1129,13 @@ def build_checklist(db: Database) -> dict[str, Any]:
 
         counts = {
             "stands": len(graph["stands"]),
+            "available_stands": sum(1 for s in graph["stands"] if s["id"] not in committed),
             "pieces_total": len(graph["pieces"]),
             "pieces_in_place": sum(1 for p in graph["pieces"] if p["status"] == IN_PLACE),
             "pieces_active": sum(1 for p in graph["pieces"] if p["status"] == ACTIVE),
             "pieces_dismantled": sum(1 for p in graph["pieces"] if p["status"] == DISMANTLED),
             "floor_pieces": sum(1 for p in graph["pieces"] if p["floor"]),
+            "stranded_pieces": len(stranded_items),
             "claimable_pieces": len(claimable),
             "active_orders": len(orders_active),
             "danger_stands": sum(1 for s in stand_impacts if s["danger"]),
@@ -864,12 +1149,14 @@ def build_checklist(db: Database) -> dict[str, Any]:
                 "note": "本清单全部条目来自同一个只读事务快照；计算期间的领单/完工不影响本份结果",
             },
             "summary": counts,
+            "stranded_pieces": stranded_items,
             "claimable_pieces": claimable,
             "stand_impacts": stand_impacts,
             "active_orders": orders_active,
             "rules": [
                 "只给原位件发单；同一件至多一张在办单。",
-                "领单绑定支架后，所有在场件（含在办件自身）仍须有可用承托。",
+                "失托件（可用支架为零）补正承托登记前不能领单；其他件领单后只要不新增失托即可继续开工。",
+                "领单绑定支架后，不得让任何此前仍有承托的在场件失去最后一副可用支架。",
                 "工人凭当前单号报拆完；旧单号/已关闭单回报退回。",
                 "确认件仍在原位可撤单，撤单恢复支架资格并允许重新领单。",
             ],

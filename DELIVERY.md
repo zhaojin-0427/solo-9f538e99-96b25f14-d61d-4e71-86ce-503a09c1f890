@@ -1,14 +1,35 @@
 # 交付报告：撤展开工单服务（FastAPI + SQLite / Docker Compose）
 
-- 任务：用 FastAPI 做开工单服务、SQLite 存单场撤展记录；按件登记已就位展品与
-  各自能独立承托它的支架（落地件可空）；只给原位件发单；并发领单按入账状态核对
-  （同件不得两张在办单、在场件不得失去最后支架）；凭当前单号报拆完，或确认仍在
-  原位后撤单（恢复支架资格、旧单回报退回）；开拆清单单快照列出可领单件并标注
-  拆支架的失托影响；Docker Compose 启动并在 `/docs` 演示；自测两组场景并汇报。
+- 任务（本轮修复）：修复**承托登记**与**领单**两处缺陷——
+  ①一副支架被在办单占用后，把另一件改成只靠这副支架仍会入账；
+  ②清单把失托件列为可领，实际连落地件都领不到单。
+  新增/改填非落地在场件按入账时占用核对、至少留一副可用支架否则整笔退回；
+  沿用原 SQLite 卷，旧账失托件可逐件补正、补好前禁领，其他件不新增失托即可继续开工；
+  开拆清单在同一份已入账状态分区列出失托件/可领件、标明可绑支架，并按支架列拆除新增失托；
+  Docker Compose 启动、/docs 演示登记退回与旧账补正；自测关键功能并汇报。
 - 交付日期：2026-12-02
-- 代码位置：`/workspace`（git 工作区，基线提交 `5ce547d initial: platform archive`）
+- 代码位置：`/workspace`（git 工作区；本轮在既有实现上增量修复，未改表结构）
 
 ---
+
+## 〇、本轮修复对照（缺陷 → 根因 → 修法）
+
+| 缺陷现象 | 根因 | 修法 | 关键位置 |
+|---|---|---|---|
+| 支架被在办单占用后，新登记/改填一件只靠该支架仍入账 | `register_piece/update_piece` 只写关系，不按当前占用做任何核对 | 写关系后在同一写事务内调用 `_registration_violations`：非落地件必须至少有一副未被在办单占用的支架，否则 409 `NO_AVAILABLE_STAND` 整笔回滚；非落地空承托同码拒绝 | `services.register_piece/update_piece/_registration_violations` |
+| 清单把失托件列为可领 | 可领清单只按 `status=in_place` 过滤，不识别“支架全被占用”的失托态 | 新增 `stranded_pieces` 派生；清单拆成 `stranded_pieces` 与 `claimable_pieces` 两个互斥分区，失托件移出可领 | `services.stranded_pieces/build_checklist` |
+| 失托场景下连落地件都领不到单 | 领单后做**全局** `safety_violations`，旧账已失托件也计入违例，拖垮所有无关领单 | 改成只拒绝**本笔新增失托** `new_violations`（前后快照差分）；旧账失托不阻塞无关领单，落地件件级领单恢复正常 | `services.new_violations/claim_order` |
+| 失托件本身仍可领单 | 领单前置只查件状态机，不查承托可用性 | 领单前先 `stranded_pieces` 判定，失托件 409 `PIECE_STRANDED`，提示用 PUT 逐件补正 | `services.claim_order` |
+| 清单未区分“已失托”与“拆后新增失托” | 旧 `would_strand` 用全局绝对状态，已失托件也被标红 | `stand_impacts.would_strand/danger` 改用新增差分；已失托件在 `directly_supports[].stranded` 标注但不重复计危险 | `services.build_checklist` |
+| 自己在办单绑定的支架被误算成自己失托 | 占用集合未区分“自己的单”与“别人的单” | 引入 `_own_committed_stand_map` 与 self-proposal 语义：自己的占用不算外部失托；但绑走自己最后一副可用支架仍按 `LAST_SUPPORT_LOST` 拒绝（报拆完前自身须留承托） | `services._violations_for_graph` |
+
+**沿用原 SQLite 卷**：未改任何表结构/索引，旧 `data/teardown.db` 直接打开即用（已实测
+`PRAGMA integrity_check=ok`、种子 5 件 4 支架 0 工单保持不变）。旧账失托是数据态而非 schema 问题，
+通过 `PUT /api/pieces/{code}` 逐件补正；另提供演示入口 `POST /api/demo/legacy-stranded?reset=true`
+在单事务内复刻“占用先入账、失托登记后到”的历史状态（现行登记核对会阻止新数据进入该状态）。
+
+---
+
 
 ## 一、做成的功能（对照需求逐条）
 
@@ -59,72 +80,52 @@ S-B 托 P-01、P-05（P-05 另有 S-C）；S-C/S-D 托 P-03；P-04 为落地件�
   应用本身以与容器相同的模块启动方式
   （`python -m uvicorn app.main:app --host 0.0.0.0 --port 8000`）实跑验证。
 
-### 1) 自动化回归：`pytest` —— 13 passed
+### 1) 自动化回归：`pytest` —— 21 passed（本轮实跑）
 
 ```
-tests/test_api.py ........  8 个（TestClient 端到端）
-tests/test_concurrency.py .....  5 个（真实线程 + 独立 SQLite 连接）
-======================== 13 passed, 1 warning in 1.25s ========================
+tests/test_api.py ........            8 个（TestClient 端到端，原有用例全保留且通过）
+tests/test_concurrency.py .....       5 个（真实线程 + 独立 SQLite 连接）
+tests/test_regression_fix.py ........ 8 个（本轮新增修复回归）
+======================== 21 passed, 1 warning in 1.8s ========================
 ```
 
-覆盖：`/docs` 与 OpenAPI 路由齐全；种子清单 S-A→P-02 危险判定；
-落地件 P-04 领单/重复领单 409/报完/重复报完 409/已拆完再领 409；
-撤单恢复与重领、旧单回报退回；危险绑定回滚且无在办单落账；
-灵活登记与冲突/404/400；清单 revision 随入账递增与审计事件；重置需 confirm；
-服务层 2 线程同件双领仅 1 成、4 线程领 4 副不同支架全成、3 线程抢同一最后支架全拒、
-撤单-重领-旧单退回-新单完工闭环、落地件无支架闭环。
+原有 13 个用例在新规则下**零改动全部通过**，证明并发、状态机、旧单退回等既有契约未被破坏。
+新增 8 个修复用例覆盖：
+- 新登记只靠被占用支架 → 409 退回且不落账；改填成只靠被占用支架 → 回滚且原登记不变；
+  非落地空承托拒绝、落地空承托允许；
+- 旧账失托件禁领（`PIECE_STRANDED`，带支架/不带支架都拒）、其他件与落地件同期正常开工；
+- 逐件补正：只留被占用支架继续退回；补一副可用支架后移出失托区；补两副空闲支架后可绑可领；
+- 清单同快照失托/可领互斥分区、`bindable_stand_codes` 标注、危险支架只统计**新增**失托。
 
-### 2) 规定的两组 HTTP 并发自测：`scripts/self_test.py` —— 36/36 通过（退出码 0）
+### 2) HTTP 自测：`scripts/self_test.py` —— 55/55 通过（退出码 0，连跑两次均通过）
 
-对真实运行的 uvicorn（`http://127.0.0.1:8000`）发起，场景用随机 tag 自建、可重复执行；
-结构化报告：`test-results/self_test_report.json`，日志：`test-results/self_test_final.log`。
-末次运行 tag=`c03b47a1`，耗时 0.18s。
+对真实运行的 uvicorn 发起，A/B 组场景用随机 tag 自建、C 组用 `?reset=true` 重建，均可重复执行；
+结构化报告：`test-results/self_test_report.json`。本轮在临时库上实测，连续两次运行均 `55/55`。
 
-**A 组：同时领不同支架**（4 线程 + `threading.Barrier(4)` 对齐后同刻发请求）
+- **A 组（17 项，并发领单，原有用例）**：4 线程屏障并发各绑不同支架全成；同件双领一胜一 409；
+  共享最后支架危险绑定 409 且点名见证件；自绑唯一支架 409；3 并发危险领单全拒无落账。
+- **B 组（14 项，撤单重领，原有用例）**：撤单恢复支架资格、重领得新单号、旧单各类回报 409、新单完工闭环。
+- **C 组（17 项，本轮新增，登记退回 + 旧账补正）**：
+  - C.1–C.6 占用支架后新件只靠它 → `NO_AVAILABLE_STAND` 整笔退回且 404 不落账；带空闲支架可登记；
+    非落地空承托拒、落地空承托允许；
+  - C.7–C.11 复刻旧账失托：清单同快照列出失托件、移出可领区；失托件领单 `PIECE_STRANDED`；
+    同期落地件领单成功（证明“其他件不新增失托即可开工”）；
+  - C.12–C.15 逐件补正成功、移出失托清单、回到可领、件级领单成功；
+  - C.16 旧账支架拆除不重复计新增失托（`danger=false`、`would_strand=[]`）。
 
-- 自建 4 个件 `GA-<tag>-1..4`，各有两副**专用**支架（`GAS<tag>iA/B`）；
-  4 个并发领单分别绑定各件的 A 支架（即 4 副不同支架）。
-- 结果：**A.1 四张单全部 201**（状态码序列 `[201,201,201,201]`），
-  A.2 四个单号互不相同（`WO-20261202-0001..0004`，线程调度导致单号与件序交叉），
-  A.3 每张单的 `piece/stand/status` 绑定正确。
-- 附加并发核对：
-  - **同一件并发双领**（Barrier(2)）：状态码 `[201,409]`，失败码为同件在办冲突，
-    服务端该件 active 单恰 1 张（A.4–A.6）；
-  - **共享最后支架的危险绑定**：见证件 `GW` 仅靠 `GGL`，候选件 `GC` 有 `GGL+备份`；
-    `GC` 绑 `GGL` 被拒 `409 LAST_SUPPORT_LOST`，明细点名 `GW`（A.7–A.8）；
-    `GW` 绑自身唯一支架同样被拒（自身报完前仍须有承托，A.9）；
-    3 线程同时发起该危险领单，**3 笔全部 409 且无工单入账**（A.10）；
-  - 并发之后清单仍可单快照读取（A.11）。
+### 3) 服务端与数据库侧核对（本轮实跑）
 
-**B 组：撤单后重领 + 旧单回报退回**（件 `RB-<tag>`，双支架 `RBS1/RBS2`）
-
-- B.1 第一次领单（绑 `RBS1`）→ 201，单号 `NO1`；
-- B.2–B.3 带 `confirm_in_place:true` 撤单 → 200 `cancelled`，
-  返回 `restored_stand_code=RBS1`、`restored_piece_code=RB-<tag>`；
-- B.4 件详情回到 `in_place`、`active_order_no=null`；
-- B.5 清单中 `RBS1` 的 `committed_by_orders=[]`（支架资格恢复）；
-- B.6 该件重新出现在 `claimable_pieces`；
-- B.7–B.8 同件重新领单（仍绑 `RBS1`）→ 201 得 `NO2`，且 `NO2 ≠ NO1`；
-- B.9 用**旧单号 `NO1`** 报拆完 → `409 ORDER_NOT_ACTIVE`；
-- B.10 对旧单号再次撤单 → `409 ORDER_NOT_ACTIVE`；
-- B.11 凭**当前新单号 `NO2`** 报拆完 → 200 `completed`；
-- B.12 对 `NO2` 重复报完 → 409；B.13 件状态 `done`；
-- B.14 走 body 接口 `/api/orders/report-complete` 用旧单号回报 → 409。
-
-### 3) 服务端与数据库侧核对（末次实例）
-
-- uvicorn 访问日志状态码分布：`200 ×9、201 ×16、409 ×10、5xx ×0`
-  （409 全部是设计内的冲突/退回；请求总数与脚本+冒烟请求数精确吻合）；日志无 traceback。
-- `/docs` → 200 `text/html`；`/openapi.json` → 39 个操作、31 个路径、
-  无重复 operationId、11 个 schema；中文路径 `/api/开拆清单` URL 编码后 200；
-  根控制台 `/` → 200；`/healthz` → healthy。
-- 对运行库做只读核对：`PRAGMA integrity_check = ok`；
-  `orders` 中不存在任何 `piece_id` 上 `active` 计数 >1；
-  末次自测后状态计数 active=5（A 组 4 + 同件双领胜方 1）、cancelled=1（B 旧单）、
-  completed=1（B 新单），与脚本断言一一对应；`audit_events` 完整记录
-  登记/领单/撤单/完工；`counters.revision` 随每次入账递增。
-- `docker compose config --quiet` 校验通过；`python -m compileall app scripts tests` 通过；
-  `bash -n scripts/run_local.sh` 通过。
+- 对真实 uvicorn 做端到端冒烟：占用 S-C 后登记只靠 S-C 的新件 → `409 NO_AVAILABLE_STAND`
+  且 `GET` 该件 404（确证整笔回滚未落账）；构造旧账失托后清单 `stranded_pieces=['L-STRAND']`、
+  可领区不含该件、领单 `409 PIECE_STRANDED`，同期落地件 P-04 领单 `201`；
+  补正（加两副空闲支架）后 `bindable_stand_codes=['L-FREE-1','L-FREE-2']`、失托区清空、绑支架领单 `201`。
+- 清单单快照一致性：单次响应内 `stranded_pieces` 与 `claimable_pieces` 互斥无重叠，带 `snapshot.revision`。
+- **沿用原 SQLite 卷**：只读打开交付库 `data/teardown.db`，`PRAGMA integrity_check=ok`，
+  仍为 4 支架 / 5 件 / 7 关系 / 0 工单的原始种子；用新代码打开旧卷无需迁移即正确计算
+  （失托 0、可领 5、S-A 对 P-02 仍判危险），且打开过程不产生多余写入。
+- `/docs` → 200 `text/html`；`/openapi.json` 路由齐全、无重复 operationId；根控制台 `/` → 200；`/healthz` → healthy。
+- `docker compose config`（Docker CLI 27.5.1 + Compose v2.32.4）校验退出码 0；
+  `python -m compileall app scripts tests` 通过。
 
 ### 复现实验的命令
 
@@ -150,13 +151,19 @@ docker compose exec teardown-api python scripts/self_test.py http://127.0.0.1:80
 1. **“领单”与支架占用的关系**：规格要求领单并发核对“不能让在场件失去最后一个支架”，
    而纯件级工单本身不改变支架状态。为让该约束在领单路径上可执行、可并发裁决，
    领单支持 `stand_code`（工人按清单标注选择本单先行拆除/占用的支架），
-   领单事务把该支架计入在办占用并做全局最后支架核对；撤单即释放（“恢复支架资格”）。
+   领单事务把该支架计入在办占用并做**新增失托**核对；撤单即释放（“恢复支架资格”）。
    不带 `stand_code` 的领单仍是规格所述的件级发单，安全不变量照常作为全局守护。
    清单的危险标注与领单拒绝使用同一判定函数，保证“清单提示的危险操作一定被事务拦下”。
-2. **一致性**：写用 `BEGIN IMMEDIATE` 串行化 + 事务内重读 + 部分唯一索引；
-   清单用单只读快照事务，满足“每份清单只用同一份已入账状态”。
-3. **可演示性**：自动种子内置 P-02/S-A 单点依赖案例，打开 `/docs` 或 `/` 即可按
-   README 的 curl 流程复现“标红→危险领单被拒→安全领单→撤单重领→旧单退回”。
+2. **旧账失托 vs 本笔新增失托（本轮关键判断）**：题目要求沿用原 SQLite 卷、旧账失托件
+   可逐件补正，且其他件不能被旧账拖累。因此安全核对从“全局绝对失托”改为“占用前后差分”：
+   `new_violations` 只拦截本笔新造成的失托，`stranded_pieces` 单独承接历史失托并禁领、引导补正。
+   同时严格区分支架是被“自己的在办单”还是“别人的在办单”占用：自己先行拆除不算外部失托，
+   但绑走自己最后一副可用支架仍拒绝（报拆完前自身须留承托）。
+3. **一致性**：写用 `BEGIN IMMEDIATE` 串行化 + 事务内重读 + 部分唯一索引；
+   清单用单只读快照事务，失托区/可领区/支架影响在同一快照内算出，满足“每份清单只用同一份已入账状态”。
+4. **可演示性**：自动种子内置 P-02/S-A 单点依赖案例；`/api/demo/legacy-stranded`
+   专门复刻现行 API 已无法写入的历史失托态，打开 `/docs` 或 `/` 即可按 README curl 流程
+   复现“登记退回→失托禁领→逐件补正→恢复可领/可绑”。
 
 ## 四、待补项 / 已知限制
 
@@ -170,7 +177,7 @@ docker compose exec teardown-api python scripts/self_test.py http://127.0.0.1:80
    可能需要按其契约再加薄别名（核心逻辑无需改动）。
 3. **支架没有独立的“已拆除/离场”生命周期接口**：规格只要求清单做拆架影响标注，
    实际安全约束通过领单绑定兑现；如后续需要工人直接报“拆支架完成”，
-   可新增 `POST /api/stands/{code}/dismantle`（复用 `safety_violations` 即可）。
+   可新增 `POST /api/stands/{code}/dismantle`（复用 `new_violations` 即可）。
 4. **单场单库、无鉴权**：符合“SQLite 存单场撤展记录”的设定；多场次需按
    `TEARDOWN_DB` 分库或增加 `scene_id` 维度；服务未加认证/授权与操作人强校验
    （`worker` 为自由文本），内网演示够用，生产化需补鉴权与审计签名。

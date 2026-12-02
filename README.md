@@ -2,10 +2,12 @@
 
 一副支架可能托着几件展品。本服务为**单场撤展**提供支架-展品承托台账与开工单能力：
 按件登记已就位展品及其**各自能独立承托它**的支架（任一副即可承重，互为冗余），
-落地件承托列表可留空；只给原位件发单；并发领单按入账时状态核对，
-保证同一件不会有两张在办单、在场件不会失去最后一个支架；
+落地件承托列表可留空；只给原位件发单；登记/改填与并发领单都按入账时状态核对，
+保证同一件不会有两张在办单、非落地件至少留一副当前可用支架、领单不会新增失托；
+**失托件补正前不能领单，其他件只要不新增失托即可继续开工**；
 工人凭当前单号报拆完，或确认件仍在原位后撤单（恢复支架资格、旧单回报退回）；
-`/api/checklist` 开拆清单在单份已入账快照上列出可领单的件，并标注拆每副支架会让哪些件失托。
+`/api/checklist` 开拆清单在单份已入账快照上分区列出**已失托件**与**可领件**、
+逐件标明**可绑支架**，并按支架列出拆除后会**新增**的失托件。
 
 - 技术栈：FastAPI 0.165 + Pydantic v2 + 标准库 `sqlite3`（WAL）+ Uvicorn
 - 演示文档：启动后打开 **http://localhost:8000/docs**（另有内置中文控制台 http://localhost:8000/ ）
@@ -62,8 +64,8 @@ python3 -m venv .venv                 # 若系统 ensurepip 缺失，见下方�
 ### 自测与回归
 
 ```bash
-.venv/bin/python -m pytest                 # 13 个 API/并发回归测试
-.venv/bin/python scripts/self_test.py      # 两组规定场景 + 安全核对，需先启动服务
+.venv/bin/python -m pytest                 # 21 个 API/并发/修复回归测试
+.venv/bin/python scripts/self_test.py      # 三组规定场景 + 安全核对，需先启动服务
 ```
 
 `self_test.py` 会用唯一 tag 自建场景，可反复对任意环境运行；
@@ -83,17 +85,28 @@ orders.status: active（在办）→ completed（凭当前单号报拆完）
 
 - 件状态：`in_place`（原位，可领单）→ `active`（已有在办单）→ `done`（已报拆完离场）；
   撤单后 `active → in_place`。
+- **登记/改填核对（按入账时占用，整笔退回）**：
+  新增（`POST /api/pieces`）或改填（`PUT /api/pieces/{code}`）一个**非落地在场件**时，
+  在 `BEGIN IMMEDIATE` 事务内按当前已入账的在办单占用核对——登记的支架里至少要有一副
+  **当前未被在办单占用**的可用支架，否则整笔回滚并返回 409 `NO_AVAILABLE_STAND`
+  （`details.violations` 点名被占用的支架）；非落地件承托列表不得为空，落地件可留空。
+  在办单期间的件拒绝改填（409 `PIECE_IN_ACTIVE_ORDER`）。
+- **失托（stranded）**：某在场非落地件登记的支架全部被**其他在办单**占用（或承托为空）。
+  失托件从可领清单移除，领单一律 409 `PIECE_STRANDED`；用 `PUT /api/pieces/{code}`
+  逐件补正、留出至少一副可用支架后即恢复可领。沿用原 SQLite 卷，旧账里的失托件无需迁移即可补正。
 - **领单核对（事务内按最新入账状态）**：
   1. 件必须存在且为 `in_place`；`active` 返回 409 `PIECE_ALREADY_HAS_ACTIVE_ORDER`
-     （响应里带当前单号），`done` 返回 409 `PIECE_DISMANTLED`。
+     （响应里带当前单号），`done` 返回 409 `PIECE_DISMANTLED`，失托返回 409 `PIECE_STRANDED`。
   2. 同一件至多一张 `active` 工单：应用状态检查 + SQLite 部分唯一索引
      `ux_orders_active_piece ON orders(piece_id) WHERE status='active'` 双保险，
      并发双领的落败方得到 409 `DUPLICATE_ACTIVE_ORDER`/`PIECE_ALREADY_HAS_ACTIVE_ORDER`。
   3. 领单可带 `stand_code` 绑定本单先行拆除/占用的支架（必须是该件已登记的承托支架）。
-     工单先落账，随后在同一 `BEGIN IMMEDIATE` 事务内对**所有在场件**
-     （`status != done`，含在办件自身——“报拆完前它自己仍须有承托”）做安全核对：
-     剔除所有在办单已绑定的支架后，每个非落地件仍至少有一副可用支架，
-     否则整笔领单回滚并返回 409 `LAST_SUPPORT_LOST`，`details.violations` 点名失托件。
+     工单先落账，随后在同一 `BEGIN IMMEDIATE` 事务内做**新增失托**核对：
+     只拒绝“本笔领单让某个此前仍有承托的件失去最后一副可用支架”的情形
+     （409 `LAST_SUPPORT_LOST`，整笔回滚，`details.violations` 点名）；
+     **旧账已存在的失托件不在此拦截**——其他件只要本笔不新增失托就能继续开工，
+     落地件的件级领单更不受影响。被领单的件自身也必须保留至少一副未被占用的支架，
+     绑走自己最后一副可用支架同样按 `LAST_SUPPORT_LOST` 拒绝。
 - **报拆完**：`POST /api/orders/{order_no}/complete`。单号必须是当前 `active` 单；
   旧单号、已完工/已撤单的单号一律 409 `ORDER_NOT_ACTIVE`（“旧单回报退回”），
   并在响应中给出该件当前在办单号（如有）。成功后件置 `done`，绑定支架随工单关闭自动释放。
@@ -103,18 +116,20 @@ orders.status: active（在办）→ completed（凭当前单号报拆完）
 - **开拆清单** `GET /api/checklist`：在单个 SQLite 只读快照事务中完成全部计算，
   响应带 `snapshot.revision` 与模式说明；计算期间发生的领单/完工不会混入同一份清单。
   内容包括：
-  - `claimable_pieces`：全部原位可领单件，含每副支架的占用状态、
-    以及每个绑定选项的 `safe_to_bind` 推演（绑定它会不会让任何件失托）；
-  - `stand_impacts`：逐支架列出直接承托的在场件、`would_lose_support`、
-    `would_strand`（拆掉它后失去最后支架的件）与 `danger` 标记和中文 `headline`；
-  - `active_orders`、`summary` 计数与规则说明。
+  - `stranded_pieces`：当前已失托件（含旧账遗留），与可领件互斥，附补正指引；
+  - `claimable_pieces`：全部原位、未失托、可领单的件，含每副支架占用状态、
+    `bindable_stand_codes`（当前可绑支架）以及每个绑定选项的 `bindable/safe_to_bind` 推演；
+  - `stand_impacts`：逐支架列出直接承托的在场件（含 `stranded` 标记）、
+    `would_strand`（拆掉它后**新增**的失托件，已失托的旧账件不重复计）与 `danger` 标记和中文 `headline`；
+  - `active_orders`、`summary`（含 `stranded_pieces`、`available_stands` 计数）与规则说明。
 - 所有写动作追加到 `audit_events`，`GET /api/audit` 可查单场撤展记录。
 
 > 语义说明：规格中“领单后该件即不再算支架（依赖统计）……但报拆完前它自己仍须有承托”
 > 与“拆哪副支架会让哪些件失去承托”的标注，在本实现中落地为
-> **领单时对所选支架的占用记账 + 全局最后支架安全核对**：
-> 清单的 what-if 推演与领单事务使用同一个安全函数 `safety_violations`，
+> **领单时对所选支架的占用记账 + 新增失托安全核对**：
+> 清单的 what-if 推演与领单事务使用同一套安全函数（`new_violations`/`stranded_pieces`），
 > 因此“清单上标红的危险绑定”在领单时必然被拒，而撤单会撤销该占用。
+> 旧账失托与本笔新增失托严格区分：前者走逐件补正、不阻塞无关领单，后者整笔回滚。
 > 领单不带 `stand_code` 时只开立件级工单、不占用支架，安全核对仍作为全局不变量守护执行。
 
 ---
@@ -141,6 +156,7 @@ orders.status: active（在办）→ completed（凭当前单号报拆完）
 | GET | `/api/audit?limit=` | 审计事件流 |
 | GET | `/api/state` | 全量台账快照 |
 | POST | `/api/demo/seed` | 幂等写入演示场景 |
+| POST | `/api/demo/legacy-stranded?reset=` | 演示用：在沿用卷里构造旧账失托件（`reset=true` 重建），供 /docs 演示补正 |
 | POST | `/api/admin/reset?confirm=true` | 清空单场记录并重种子（body `{"confirm":true}` 亦可） |
 
 兼容别名路径：`/api/items`、`/api/exhibits`（件）、`/api/supports`（支架）、
@@ -183,6 +199,37 @@ curl -s -X POST $BASE/api/orders/$NO/cancel -H 'Content-Type: application/json' 
 curl -s -X POST $BASE/api/orders -H 'Content-Type: application/json' -d '{"piece_code":"P-01"}' | jq '.order_no'
 curl -i -X POST $BASE/api/orders/$NO/complete -H 'Content-Type: application/json' -d '{}'  # 409
 ```
+
+### 登记退回与旧账失托补正演示（/docs 可直接点）
+
+```bash
+BASE=http://localhost:8000
+
+# A) 登记被退回：先让 S-C 被在办单占用，再登记一件只靠 S-C 的非落地件
+curl -s -X POST $BASE/api/orders -H 'Content-Type: application/json' \
+  -d '{"piece_code":"P-03","stand_code":"S-C"}' | jq '.order_no'
+curl -i -X POST $BASE/api/pieces -H 'Content-Type: application/json' \
+  -d '{"code":"N-ONLY-C","stand_codes":["S-C"]}'                      # 409 NO_AVAILABLE_STAND，整笔退回
+# 加一副空闲支架即可入账
+curl -s -X POST $BASE/api/pieces -H 'Content-Type: application/json' \
+  -d '{"code":"N-OK","stand_codes":["S-C","S-D"]}' | jq '.code'       # 201
+
+# B) 旧账失托件：构造一个历史状态（支架 L-OLD 被在办单占用，L-STRAND 只靠它）
+curl -s -X POST "$BASE/api/demo/legacy-stranded?reset=true" | jq
+curl -s $BASE/api/checklist | jq '{stranded: [.stranded_pieces[].piece_code],
+                                   claimable_has_strand: any(.claimable_pieces[]; .piece_code=="L-STRAND")}'
+curl -i -X POST $BASE/api/orders -H 'Content-Type: application/json' \
+  -d '{"piece_code":"L-STRAND"}'                                      # 409 PIECE_STRANDED，补正前禁领
+
+# C) 逐件补正：登记两副未被占用的新支架 → 恢复可领、可绑
+curl -s -X PUT $BASE/api/pieces/L-STRAND -H 'Content-Type: application/json' \
+  -d '{"code":"L-STRAND","floor":false,"stand_codes":["L-OLD","L-FREE-1","L-FREE-2"]}' | jq '.code'
+curl -s -X POST $BASE/api/orders -H 'Content-Type: application/json' \
+  -d '{"piece_code":"L-STRAND","stand_code":"L-FREE-1"}' | jq '.order_no'   # 201
+```
+
+> 失托存在期间，其他件（含落地件 P-04）的领单只要不新增失托就照常成功；
+> 清单 `stand_impacts[].would_strand` 只统计“拆除后新增的失托”，旧账已失托件不重复计危险。
 
 ---
 

@@ -25,7 +25,7 @@ from .schemas import (
     StandIn,
     WorkerNoteIn,
 )
-from .seed import seed_demo
+from .seed import seed_demo, seed_legacy_stranded
 
 DASHBOARD_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -90,13 +90,14 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="cards" id="cards"></div>
 
   <section>
-    <h2>① 开拆清单：可领单的件 <span class="tag">每份清单取自同一已入账快照</span>
+    <h2>① 开拆清单：可领单的件 <span class="tag">每份清单取自同一已入账快照；标明可绑支架</span>
       <button class="ghost refresh" onclick="loadAll()">刷新</button></h2>
+    <div id="stranded"></div>
     <div id="claimable"></div>
   </section>
 
   <section>
-    <h2>② 拆哪副支架会让哪些件失去承托 <span class="tag">danger = 会使在场件失去最后一个支架</span></h2>
+    <h2>② 拆哪副支架会让哪些件失去承托 <span class="tag">danger = 拆除后会新增失托件（按支架列出）</span></h2>
     <div id="impacts"></div>
   </section>
 
@@ -144,14 +145,26 @@ async function loadAll() {
     const cl = await api('GET', '/api/checklist');
     const s = cl.summary;
     $('cards').innerHTML = [
-      ['可领单件', s.claimable_pieces], ['在办单', s.active_orders],
+      ['可领单件', s.claimable_pieces], ['失托件(补正前禁领)', s.stranded_pieces ?? 0],
+      ['可用支架', s.available_stands ?? s.stands], ['在办单', s.active_orders],
       ['危险支架', s.danger_stands], ['支架总数', s.stands],
       ['展品总数', s.pieces_total], ['已拆完', s.pieces_dismantled],
       ['清单版本', cl.snapshot.revision],
     ].map(([l,n]) => `<div class="card"><div class="n">${n}</div><div class="l">${l}</div></div>`).join('');
 
+    $('stranded').innerHTML = (cl.stranded_pieces && cl.stranded_pieces.length) ?
+      `<table style="margin-bottom:10px"><thead><tr>
+        <th>失托件编号</th><th>名称</th><th>登记支架</th><th>被占用支架</th><th>状态/补正</th></tr></thead><tbody>` +
+      cl.stranded_pieces.map(p => `<tr>
+        <td><b>${esc(p.piece_code)}</b></td>
+        <td>${esc(p.piece_name)}</td>
+        <td>${(p.registered_stand_codes||[]).map(c=>`<span class="pill">${esc(c)}</span>`).join('') || '<span class="muted">空</span>'}</td>
+        <td>${(p.blocked_stand_codes||[]).map(c=>`<span class="pill danger">${esc(c)}</span>`).join('') || '<span class="muted">—</span>'}</td>
+        <td><span class="pill danger">失托·禁止领单</span><br><span class="muted">${esc(p.remediation)}</span></td>
+      </tr>`).join('') + `</tbody></table>` : '';
+
     $('claimable').innerHTML = `<table><thead><tr>
-      <th>件编号</th><th>名称</th><th>类型</th><th>登记支架（各自独立承托）</th><th>领单</th></tr></thead><tbody>` +
+      <th>件编号</th><th>名称</th><th>类型</th><th>登记支架（各自独立承托）</th><th>可绑支架 / 领单</th></tr></thead><tbody>` +
       cl.claimable_pieces.map(p => `<tr>
         <td><b>${esc(p.piece_code)}</b></td>
         <td>${esc(p.piece_name)}</td>
@@ -160,8 +173,8 @@ async function loadAll() {
             ${p.single_last_stand ? '<br><span class="pill danger">当前仅剩一副可用支架</span>' : ''}</td>
         <td class="row-actions">
           <button onclick="claim('${esc(p.piece_code)}', null)">直接领单</button>
-          ${p.bind_options.filter(o=>o.safe_to_bind).map(o=>`<button class="ghost" title="绑定 ${esc(o.stand_code)}：领单后该支架计入本单占用" onclick="claim('${esc(p.piece_code)}','${esc(o.stand_code)}')">领单并绑 ${esc(o.stand_code)}</button>`).join('')}
-          ${p.bind_options.filter(o=>!o.safe_to_bind).map(o=>`<button class="danger-btn" disabled title="${esc(o.would_strand.map(w=>w.message).join('；'))}">绑 ${esc(o.stand_code)} 会致失托</button>`).join('')}
+          ${p.bind_options.filter(o=>o.bindable).map(o=>`<button class="ghost" title="绑定 ${esc(o.stand_code)}：领单后该支架计入本单占用，且不新增失托" onclick="claim('${esc(p.piece_code)}','${esc(o.stand_code)}')">领单并绑 ${esc(o.stand_code)}</button>`).join('')}
+          ${p.bind_options.filter(o=>!o.bindable).map(o=>`<button class="danger-btn" disabled title="${esc((o.would_strand||[]).map(w=>w.message).join('；') || '该支架已被在办单占用')}">绑 ${esc(o.stand_code)} 不可绑</button>`).join('')}
         </td></tr>`).join('') +
       `</tbody></table><p class="muted" style="margin:8px 0 0">快照：${esc(cl.snapshot.mode)}；生成于 ${esc(cl.generated_at)}</p>`;
 
@@ -459,6 +472,17 @@ def create_app(db_path: str | None = None, seed_demo_flag: bool | None = None) -
     @app.post("/api/demo/seed", tags=["运维"], summary="幂等写入演示场景")
     def demo_seed(db: Database = Depends(get_db)) -> dict[str, Any]:
         return {"ok": True, "seed": seed_demo(db)}
+
+    @app.post(
+        "/api/demo/legacy-stranded",
+        tags=["运维"],
+        summary="演示用：在沿用的 SQLite 卷里构造一个旧账失托件（可逐件补正）",
+    )
+    def demo_legacy_stranded(
+        reset: bool = Query(default=False, description="true 时先清掉该演示场景再重建"),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        return {"ok": True, "legacy": seed_legacy_stranded(db, reset=reset)}
 
     @app.post("/api/admin/reset", tags=["运维"],
               summary="清空单场记录并（可选）重新写入演示场景（需 confirm=true）")
